@@ -31,6 +31,8 @@ class RoadBoundary(BaseModel):
     leftBottomX: float
     rightTopX: float
     rightBottomX: float
+    topY: float = 52.0
+    bottomY: float = 97.0
     confidence: float = 0.0
 
 class VideoOverlayMetadata(BaseModel):

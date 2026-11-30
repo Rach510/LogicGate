@@ -4,6 +4,7 @@ import { analyticsApi } from "@/api/analytics";
 import { budgetsApi } from "@/api/budgets";
 import { projectsApi } from "@/api/projects";
 import { videoApi } from "@/api/video";
+import { BASE } from "@/lib/api";
 import type { AnalyticsData, BudgetData, Project, RoadLocation, VideoOverlayMetadata } from "@/types";
 
 const emptyAnalytics = (project: Project): AnalyticsData => ({
@@ -61,7 +62,7 @@ export function useRoadRead() {
     setVideo(videoResult.status === "fulfilled" ? videoResult.value : emptyVideo);
 
     try {
-      const imageUrl = `/api/projects/${project.id}/image`;
+      const imageUrl = `${BASE}/projects/${project.id}/image`;
       const res = await fetch(imageUrl);
       setBgImage(res.ok ? imageUrl : undefined);
     } catch {
@@ -81,7 +82,7 @@ export function useRoadRead() {
     if (file) {
       const result = await videoApi.uploadImage(project.id, file);
       setVideo(result);
-      setBgImage(`/api/projects/${project.id}/image`);
+      setBgImage(`${BASE}/projects/${project.id}/image`);
       const [nextAnalytics, nextBudget] = await Promise.all([
         analyticsApi.get(project.id),
         budgetsApi.get(project.id),

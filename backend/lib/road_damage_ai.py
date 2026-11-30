@@ -1,10 +1,24 @@
 """Road-damage-specific YOLO inference for RoadRead.
 
-The checkpoint is a YOLOv8s model trained on the RDD2022 road-damage taxonomy:
-longitudinal crack, transverse crack, alligator/fatigue crack and pothole.
-The model is downloaded lazily so the API can still boot when the checkpoint is
-not yet present locally. Set ROAD_DAMAGE_MODEL_PATH to a local .pt file when
-internet access is unavailable.
+The primary checkpoint is a YOLOv8s or YOLO11 model trained on the RDD2022
+road-damage taxonomy:
+  D00: Longitudinal crack
+  D10: Transverse crack
+  D20: Alligator crack
+  D40: Pothole
+
+Supports both PyTorch (.pt) and ONNX (.onnx) checkpoints on CPU.
+Configurable via environment variables:
+  ROAD_DAMAGE_MODEL_PATH: Path to local .pt or .onnx checkpoint
+  ROAD_DAMAGE_IMGSZ: Inference image size (default: 960 for pt, 640 for onnx)
+  ROAD_DAMAGE_CONF: Base detector confidence floor (default: 0.10)
+  ROAD_DAMAGE_IOU: NMS IoU threshold (default: 0.45)
+  ROAD_DAMAGE_MAX_DET: Maximum detections to return (default: 300)
+  ROAD_DAMAGE_FILTER: "off" (default) or "adaptive"
+  ROAD_DAMAGE_CONF_D00: D00 confidence threshold (default: 0.22)
+  ROAD_DAMAGE_CONF_D10: D10 confidence threshold (default: 0.22)
+  ROAD_DAMAGE_CONF_D20: D20 confidence threshold (default: 0.22)
+  ROAD_DAMAGE_CONF_D40: D40 confidence threshold (default: 0.14)
 """
 from __future__ import annotations
 
@@ -27,6 +41,7 @@ MODEL_URL = os.getenv(
 
 _MODEL = None
 _MODEL_LOCK = Lock()
+_INFERENCE_LOCK = Lock()
 
 CLASS_NAMES = {
     "D00": "Longitudinal crack",
@@ -34,20 +49,35 @@ CLASS_NAMES = {
     "D20": "Alligator crack",
     "D40": "Pothole",
 }
-CLASS_THRESHOLDS = {"D00": 0.22, "D10": 0.22, "D20": 0.22, "D40": 0.14}
+
+# Baseline thresholds tuned on RDD validation data
+CLASS_THRESHOLDS = {
+    "D00": 0.22,
+    "D10": 0.22,
+    "D20": 0.22,
+    "D40": 0.14,
+}
+
+# Taxonomy mappings for checkpoints with varying naming conventions
 ALIASES = {
     "0": "D00", "1": "D10", "2": "D20", "3": "D40",
     "D00": "D00", "D10": "D10", "D20": "D20", "D40": "D40",
-    "LONGITUDINAL CRACK": "D00", "TRANSVERSE CRACK": "D10",
-    "ALLIGATOR CRACK": "D20", "ALLIGATOR/FATIGUE CRACK": "D20",
-    "FATIGUE CRACK": "D20", "POTHOLE": "D40", "OTHER": None,
+    "LONGITUDINAL CRACK": "D00", "LONGITUDINAL_CRACK": "D00",
+    "TRANSVERSE CRACK": "D10", "TRANSVERSE_CRACK": "D10",
+    "ALLIGATOR CRACK": "D20", "ALLIGATOR_CRACK": "D20",
+    "ALLIGATOR/FATIGUE CRACK": "D20", "FATIGUE CRACK": "D20", "FATIGUE_CRACK": "D20",
+    "POTHOLE": "D40",
 }
 
 
 def _download_model() -> None:
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    if MODEL_PATH.exists() and MODEL_PATH.stat().st_size >= 10_000_000:
+    """Download default model if missing. Does not reject nano checkpoints (<10MB)."""
+    MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if MODEL_PATH.is_file() and MODEL_PATH.stat().st_size > 0:
         return
+    # If explicitly configured path is missing, fail clearly
+    if os.getenv("ROAD_DAMAGE_MODEL_PATH"):
+        raise FileNotFoundError(f"Configured checkpoint not found: {MODEL_PATH}")
     if not MODEL_URL:
         raise RuntimeError("ROAD_DAMAGE_MODEL_URL is not configured and no local checkpoint was supplied")
 
@@ -62,8 +92,9 @@ def _download_model() -> None:
                 for chunk in response.iter_content(chunk_size=1024 * 1024):
                     if chunk:
                         handle.write(chunk)
-        if tmp.stat().st_size < 10_000_000:
-            raise RuntimeError("Downloaded checkpoint is unexpectedly small")
+        # Nano checkpoints are ~5-6 MB; only reject empty/truncated downloads
+        if tmp.stat().st_size < 1_000_000:
+            raise RuntimeError(f"Downloaded checkpoint is unexpectedly small ({tmp.stat().st_size} bytes)")
         tmp.replace(MODEL_PATH)
     except Exception:
         try:
@@ -88,82 +119,153 @@ def _ensure_model():
             _download_model()
         except Exception as exc:
             raise RuntimeError(
-                "Road-damage model is not available. Ensure this machine has internet access "
-                "or set ROAD_DAMAGE_MODEL_PATH to a local yolov8s RDD2022 checkpoint."
+                f"Road-damage model is not available at {MODEL_PATH}. Ensure this machine has internet access "
+                "or set ROAD_DAMAGE_MODEL_PATH to a valid local .pt or .onnx checkpoint."
             ) from exc
+
         _MODEL = YOLO(str(MODEL_PATH))
         logger.info("RoadRead RDD2022 model loaded from %s", MODEL_PATH)
         return _MODEL
 
 
 def _normalise_class(raw_name: str, cls_id: int) -> str | None:
+    """Map raw class identifier to RDD2022 code. Fails closed on COCO/unknown classes."""
     text = str(raw_name).strip().upper().replace("_", " ")
-    return ALIASES.get(text, ALIASES.get(str(cls_id)))
+    if text in ALIASES:
+        return ALIASES[text]
+    # Only fall back to index if raw_name was purely numeric or empty
+    if text.isdigit() or not text:
+        return ALIASES.get(str(cls_id))
+    # Explicitly fail closed on unknown text classes (e.g. COCO 'person', 'car')
+    return None
 
 
-def _inside_road_surface(cx: int, cy: int, h: int, w: int, road_mask: np.ndarray | None) -> bool:
-    if cy < int(h * 0.22):
+def _inside_road_surface(
+    cx: int, cy: int, h: int, w: int,
+    road_mask: np.ndarray | None,
+    bbox: tuple[int, int, int, int] | None = None,
+) -> bool:
+    """Optional adaptive road surface validation.
+    
+    No hardcoded fixed horizon or trapezoid margins. Empty or invalid masks fail open.
+    Uses padded bounding box overlap rather than a single center point to avoid
+    rejecting dark, water-filled, or boundary pothole craters.
+    """
+    if h <= 0 or w <= 0 or not (0 <= cx < w and 0 <= cy < h):
         return False
-    t = np.clip((cy / max(h - 1, 1) - 0.22) / 0.78, 0.0, 1.0)
-    left = w * (0.22 - 0.22 * t)
-    right = w * (0.78 + 0.22 * t)
-    if not (left <= cx <= right):
-        return False
-    if road_mask is not None:
-        if not (0 <= cy < road_mask.shape[0] and 0 <= cx < road_mask.shape[1]):
-            return False
-        # Check local neighborhood (within 25px) to confirm nearby road surface,
-        # preventing false rejections on dark, shadowed, or water-filled pothole craters
-        y_min, y_max = max(0, cy - 25), min(road_mask.shape[0], cy + 26)
-        x_min, x_max = max(0, cx - 25), min(road_mask.shape[1], cx + 26)
-        if np.count_nonzero(road_mask[y_min:y_max, x_min:x_max]) == 0:
-            return False
-    return True
+    if road_mask is None or road_mask.ndim != 2 or road_mask.shape != (h, w):
+        return True
+    mask = np.isfinite(road_mask) & (road_mask > 0)
+    coverage = float(np.mean(mask))
+    if coverage < 0.05 or coverage > 0.98:
+        return True  # Mask failed or covers entire frame, fail open
+
+    if bbox is None:
+        bbox = (cx, cy, cx + 1, cy + 1)
+    x1, y1, x2, y2 = bbox
+    pad = max(2, int(round(min(h, w) * 0.04)))
+    roi = mask[max(0, y1 - pad):min(h, y2 + pad), max(0, x1 - pad):min(w, x2 + pad)]
+    return bool(roi.size and np.mean(roi) >= 0.01)
 
 
 def predict_damage(image: np.ndarray, road_mask: np.ndarray | None = None) -> list[dict]:
+    """Execute road damage detection on a single image.
+    
+    Returns list of dicts:
+      code: "D00"|"D10"|"D20"|"D40"
+      label: Human-readable class name
+      confidence: Confidence percentage (0.0 to 100.0)
+      x1, y1, x2, y2: Pixel bounding box coordinates
+    """
+    if image is None or image.ndim != 3 or image.shape[2] != 3 or image.size == 0:
+        raise ValueError("Expected a nonempty HWC BGR image")
+
+    mode = os.getenv("ROAD_DAMAGE_FILTER", "off").lower()
+    if mode not in {"off", "adaptive"}:
+        raise ValueError("ROAD_DAMAGE_FILTER must be 'off' or 'adaptive'")
+
     model = _ensure_model()
-    results = model.predict(
-        source=image,
-        imgsz=960,
-        conf=0.10,
-        iou=0.45,
-        max_det=20,
-        verbose=False,
-        device="cpu",
-    )
-    if not results:
-        return []
-    result = results[0]
-    boxes = getattr(result, "boxes", None)
-    if boxes is None:
+
+    thresholds = {
+        code: float(os.getenv(f"ROAD_DAMAGE_CONF_{code}", str(value)))
+        for code, value in CLASS_THRESHOLDS.items()
+    }
+    if any(not 0 <= value <= 1 for value in thresholds.values()):
+        raise ValueError("Class thresholds must be between 0.0 and 1.0")
+
+    # Set default imgsz: 640 for ONNX exports, 960 for PyTorch
+    default_imgsz = "640" if str(MODEL_PATH).lower().endswith(".onnx") else "960"
+    imgsz = int(os.getenv("ROAD_DAMAGE_IMGSZ", default_imgsz))
+    conf_floor = min(float(os.getenv("ROAD_DAMAGE_CONF", "0.10")), min(thresholds.values()))
+    iou_thresh = float(os.getenv("ROAD_DAMAGE_IOU", "0.45"))
+    max_det = int(os.getenv("ROAD_DAMAGE_MAX_DET", "300"))
+
+    with _INFERENCE_LOCK:
+        results = model.predict(
+            source=image,
+            imgsz=imgsz,
+            conf=conf_floor,
+            iou=iou_thresh,
+            max_det=max_det,
+            verbose=False,
+            device="cpu",
+        )
+
+    if not results or results[0].boxes is None:
         return []
 
+    result = results[0]
     names = getattr(result, "names", None) or getattr(model, "names", {})
+    mapped = {
+        int(k): _normalise_class(str(v), int(k))
+        for k, v in (names.items() if isinstance(names, dict) else enumerate(names))
+    }
+
+    # Strict check: fail closed on incompatible/COCO models
+    if set(mapped.values()) != set(CLASS_NAMES) or len(mapped) != 4:
+        raise ValueError(
+            f"Checkpoint classes incompatible with RDD2022 taxonomy. Expected D00..D40, got {names}"
+        )
+
     h, w = image.shape[:2]
     detections: list[dict] = []
-    for box in boxes:
+
+    for box in result.boxes:
         cls_id = int(box.cls[0])
-        raw_name = names.get(cls_id, cls_id) if isinstance(names, dict) else cls_id
-        code = _normalise_class(str(raw_name), cls_id)
-        if code not in CLASS_NAMES:
+        code = mapped.get(cls_id)
+        if not code or code not in CLASS_NAMES:
             continue
+
         confidence = float(box.conf[0])
-        if confidence < CLASS_THRESHOLDS[code]:
+        if confidence < thresholds[code]:
             continue
-        x1, y1, x2, y2 = [int(round(v)) for v in box.xyxy[0].tolist()]
-        x1, y1 = max(0, x1), max(0, y1)
-        x2, y2 = min(w - 1, x2), min(h - 1, y2)
-        if x2 <= x1 or y2 <= y1:
+
+        coords = np.asarray(box.xyxy[0].tolist(), dtype=float)
+        if not np.all(np.isfinite(coords)):
             continue
-        cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
-        if not _inside_road_surface(cx, cy, h, w, road_mask):
+
+        x1, y1, x2, y2 = [int(round(v)) for v in coords]
+        x1, x2 = max(0, min(w, x1)), max(0, min(w, x2))
+        y1, y2 = max(0, min(h, y1)), max(0, min(h, y2))
+        bw, bh = x2 - x1, y2 - y1
+        if bw <= 0 or bh <= 0:
             continue
+
+        # Adaptive spatial filtering (only if explicitly enabled; off by default)
+        if mode == "adaptive":
+            cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+            if not _inside_road_surface(cx, cy, h, w, road_mask, (x1, y1, x2, y2)):
+                continue
+
         detections.append({
             "code": code,
             "label": CLASS_NAMES[code],
             "confidence": round(confidence * 100.0, 1),
-            "x1": x1, "y1": y1, "x2": x2, "y2": y2,
+            "x1": x1,
+            "y1": y1,
+            "x2": x2,
+            "y2": y2,
         })
-    detections.sort(key=lambda item: item["confidence"], reverse=True)
-    return detections[:12]
+
+    # Return all valid detections sorted by confidence (no arbitrary 12-cap)
+    return sorted(detections, key=lambda d: d["confidence"], reverse=True)

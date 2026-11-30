@@ -1,4 +1,4 @@
-const BASE = "/api";
+import { BASE } from "@/lib/api";
 
 export const reportsApi = {
   download: async (projectId: string, scope: "frame" | "full") => {

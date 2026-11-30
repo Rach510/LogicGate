@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { ArrowRight, CircleUserRound, LogOut, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -21,18 +21,47 @@ type AppStage = "auth" | "onboarding" | "processing" | "app";
 
 export default function App() {
   const { user, signIn, signOut } = useAuth();
-const { projects, activeProject, analytics, budget, video, bgImage, loadWorkspace, createProject } = useRoadRead();  const [stage, setStage] = useState<AppStage>("auth");
+  const { projects, activeProject, analytics, budget, video, bgImage, loadWorkspace, createProject } = useRoadRead();
+  const [stage, setStage] = useState<AppStage>("auth");
   const [view, setView] = useState<AppView>("dashboard");
   const [issueOpen, setIssueOpen] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
+  const pendingActionRef = useRef<Promise<unknown> | null>(null);
 
-  const enterWorkspace = async (project: Project) => { await loadWorkspace(project); setStage("app"); setView("dashboard"); };
-  const handleCreate = async (name: string, fileName: string, location: RoadLocation | null, file: File | null) => { setStage("processing"); try { await createProject(name, fileName, location, file); setStage("app"); } catch (error) { console.error("RoadRead analysis failed", error); setStage("onboarding"); } };
+  const enterWorkspace = (project: Project) => {
+    setStage("processing");
+    pendingActionRef.current = loadWorkspace(project).catch((err) => {
+      console.error("Failed to load workspace", err);
+    });
+  };
+
+  const handleCreate = (name: string, fileName: string, location: RoadLocation | null, file: File | null) => {
+    setStage("processing");
+    pendingActionRef.current = createProject(name, fileName, location, file).catch((error) => {
+      console.error("RoadRead analysis failed", error);
+      throw error;
+    });
+  };
+
+  const handleProcessingComplete = async () => {
+    try {
+      if (pendingActionRef.current) {
+        await pendingActionRef.current;
+      }
+      setStage("app");
+      setView("dashboard");
+    } catch {
+      setStage("onboarding");
+    } finally {
+      pendingActionRef.current = null;
+    }
+  };
+
   const handleSignOut = () => { signOut(); setStage("auth"); setView("dashboard"); };
   const displayUser = user ?? mockUser;
   if (stage === "auth") return <AuthView onSubmit={(email) => { void signIn(email).then(() => setStage("onboarding")); }} />;
-  if (stage === "onboarding") return <OnboardingView projects={projects} onExisting={(project) => { void enterWorkspace(project); }} onCreate={(name, fileName, location, file) => { void handleCreate(name, fileName, location, file); }} />;
-  if (stage === "processing") return <ProcessingView />;
+  if (stage === "onboarding") return <OnboardingView projects={projects} onExisting={(project) => { enterWorkspace(project); }} onCreate={(name, fileName, location, file) => { handleCreate(name, fileName, location, file); }} />;
+  if (stage === "processing") return <ProcessingView onComplete={() => void handleProcessingComplete()} />;
   if (!activeProject || !analytics || !budget || !video) return null;
   return <div data-testid="roadread-app" className="min-h-svh bg-[#08100f]"><FloatingNavigation activeView={view} onChange={setView} onAccount={() => setAccountOpen(true)} user={displayUser} /><AnimatePresence mode="wait"><motion.div key={view} initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -5 }} transition={{ duration: 0.2 }}>
   {view === "dashboard" && <DashboardView project={activeProject} analytics={analytics} budget={budget} video={video} bgImage={bgImage} onVideo={() => setView("video")} onReport={() => setIssueOpen(true)} />}

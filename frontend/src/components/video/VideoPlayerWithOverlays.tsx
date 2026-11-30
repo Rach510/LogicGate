@@ -51,19 +51,148 @@ export function VideoPlayerWithOverlays({ metadata, compact = false, onExpand, b
   const geometryVisible = Boolean(boundary && boundary.confidence > 0);
   const leftTop = boundary?.leftTopX ?? 38; const leftBottom = boundary?.leftBottomX ?? 7;
   const rightTop = boundary?.rightTopX ?? 62; const rightBottom = boundary?.rightBottomX ?? 93;
+  const topY = boundary?.topY ?? 52; const bottomY = boundary?.bottomY ?? 97;
+  const badgeX = (leftTop + rightTop + leftBottom + rightBottom) / 4;
 
-  return <div data-testid="video-analysis-player" className={`video-stage relative overflow-hidden rounded-[28px] bg-[#16201f] shadow-2xl ${compact ? "min-h-[340px]" : "min-h-[560px] sm:min-h-[calc(100vh-180px)]"}`}>
-    {isVideo && metadata.mediaUrl ? <video ref={videoRef} src={metadata.mediaUrl} muted={muted} playsInline preload="metadata" onTimeUpdate={handleTimeUpdate} onPlay={()=>setPlaying(true)} onPause={()=>setPlaying(false)} onEnded={()=>setPlaying(false)} className="absolute inset-0 h-full w-full object-cover opacity-75" /> : <img src={metadata.mediaUrl ?? bgImage ?? roadImage} alt="Uploaded road survey" className="absolute inset-0 h-full w-full object-cover opacity-75" />}
+  const mediaSrc = useMemo(() => {
+    if (bgImage) return bgImage;
+    if (metadata.mediaUrl) {
+      return metadata.mediaUrl.includes("?") ? metadata.mediaUrl : `${metadata.mediaUrl}?t=${Date.now()}`;
+    }
+    return roadImage;
+  }, [bgImage, metadata.mediaUrl]);
+
+  return <div data-testid="video-analysis-player" className={`video-stage relative w-full overflow-hidden rounded-[28px] bg-[#16201f] shadow-2xl ${compact ? "aspect-[16/9] min-h-[320px]" : "aspect-[16/10] max-h-[calc(100vh-210px)] min-h-[460px]"}`}>
+    {isVideo && metadata.mediaUrl ? <video ref={videoRef} src={metadata.mediaUrl} muted={muted} playsInline preload="metadata" onTimeUpdate={handleTimeUpdate} onPlay={()=>setPlaying(true)} onPause={()=>setPlaying(false)} onEnded={()=>setPlaying(false)} className="absolute inset-0 h-full w-full object-cover opacity-75" /> : <img key={mediaSrc} src={mediaSrc} alt="Uploaded road survey" className="absolute inset-0 h-full w-full object-cover opacity-75" />}
     <div className="video-tint absolute inset-0" />
     {geometryVisible && <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="pointer-events-none absolute inset-0 h-full w-full" aria-label="Detected road boundary overlay">
-      <path d={`M${leftTop} 38 L${leftBottom} 97 L${rightBottom} 97 L${rightTop} 38 Z`} fill="rgba(184,233,134,0.08)" stroke="rgba(184,233,134,0.92)" strokeWidth="0.3" />
-      <path d={`M${leftTop} 38 L${leftBottom} 97 M${rightTop} 38 L${rightBottom} 97`} stroke="rgba(184,233,134,0.92)" strokeWidth="0.3" strokeDasharray="1 0.8" />
+      <defs>
+        <linearGradient id="roadCorridorGrad" x1="0%" y1="100%" x2="0%" y2="0%">
+          <stop offset="0%" stopColor="#38ef7d" stopOpacity="0.14" />
+          <stop offset="60%" stopColor="#11998e" stopOpacity="0.08" />
+          <stop offset="100%" stopColor="#11998e" stopOpacity="0.01" />
+        </linearGradient>
+        <linearGradient id="kerbLineGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+          <stop offset="0%" stopColor="#38ef7d" stopOpacity="0.3" />
+          <stop offset="100%" stopColor="#38ef7d" stopOpacity="0.95" />
+        </linearGradient>
+      </defs>
+
+      {/* Free-form perspective road polygon highlighting the active carriageway */}
+      <polygon
+        points={`${leftTop},${topY} ${rightTop},${topY} ${rightBottom},${bottomY} ${leftBottom},${bottomY}`}
+        fill="url(#roadCorridorGrad)"
+      />
+
+      {/* Outer Road Edges / Curbs */}
+      <line
+        x1={leftTop}
+        y1={topY}
+        x2={leftBottom}
+        y2={bottomY}
+        stroke="url(#kerbLineGrad)"
+        strokeWidth="0.45"
+        strokeLinecap="round"
+      />
+      <line
+        x1={rightTop}
+        y1={topY}
+        x2={rightBottom}
+        y2={bottomY}
+        stroke="url(#kerbLineGrad)"
+        strokeWidth="0.45"
+        strokeLinecap="round"
+      />
+
+      {/* Single clean road width span bar across the lower road corridor */}
+      {measurement.roadWidth > 0 && (
+        <g>
+          {/* Edge ticks */}
+          <line
+            x1={leftBottom + (rightBottom - leftBottom) * 0.04}
+            y1={bottomY - 6.5}
+            x2={leftBottom + (rightBottom - leftBottom) * 0.04}
+            y2={bottomY - 2.5}
+            stroke="#38ef7d"
+            strokeWidth="0.4"
+          />
+          <line
+            x1={rightBottom - (rightBottom - leftBottom) * 0.04}
+            y1={bottomY - 6.5}
+            x2={rightBottom - (rightBottom - leftBottom) * 0.04}
+            y2={bottomY - 2.5}
+            stroke="#38ef7d"
+            strokeWidth="0.4"
+          />
+          {/* Transverse width span line */}
+          <line
+            x1={leftBottom + (rightBottom - leftBottom) * 0.04}
+            y1={bottomY - 4.5}
+            x2={rightBottom - (rightBottom - leftBottom) * 0.04}
+            y2={bottomY - 4.5}
+            stroke="#38ef7d"
+            strokeWidth="0.35"
+            strokeDasharray="2 1.2"
+          />
+        </g>
+      )}
     </svg>}
     <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="pointer-events-none absolute inset-0 h-full w-full">
-      {metadata.boxes.map((box) => <g key={`${box.label}-${box.x}-${box.y}`}><rect x={box.x} y={box.y} width={box.width} height={box.height} fill="rgba(237,111,97,0.08)" stroke="#edb06c" strokeWidth="0.28" rx="0.5" /><text x={box.x+0.5} y={Math.max(5,box.y-1)} fontSize="2.2" fill="#ffd699">{box.label} {box.confidence.toFixed(0)}%</text></g>)}
-      {metadata.points.map((point) => <circle key={`${point.label}-${point.x}-${point.y}`} cx={point.x} cy={point.y} r="0.8" fill="#b8e986" stroke="#10241d" strokeWidth="0.3" />)}
+      {metadata.boxes.map((box, idx) => {
+        const labelText = `${box.label} ${box.confidence.toFixed(0)}%`;
+        const charWidth = 1.35;
+        const badgeW = Math.max(12, labelText.length * charWidth + 2);
+        const badgeH = 3.8;
+        const badgeX = Math.min(Math.max(0.5, box.x), 100 - badgeW - 0.5);
+        const badgeY = box.y > badgeH + 1.2 ? box.y - badgeH - 0.6 : box.y + box.height + 0.6;
+        return (
+          <g key={`${box.label}-${box.x}-${box.y}-${idx}`}>
+            <rect
+              x={box.x}
+              y={box.y}
+              width={box.width}
+              height={box.height}
+              fill="rgba(237,111,97,0.08)"
+              stroke="#edb06c"
+              strokeWidth="0.32"
+              rx="0.5"
+            />
+            <rect
+              x={badgeX}
+              y={badgeY}
+              width={badgeW}
+              height={badgeH}
+              rx="0.8"
+              fill="rgba(16, 28, 24, 0.92)"
+              stroke="#edb06c"
+              strokeWidth="0.25"
+            />
+            <text
+              x={badgeX + badgeW / 2}
+              y={badgeY + badgeH / 2 + 1.0}
+              textAnchor="middle"
+              fontSize="1.9"
+              fontWeight="600"
+              fill="#ffd699"
+            >
+              {labelText}
+            </text>
+          </g>
+        );
+      })}
+      {metadata.points.map((point, idx) => <circle key={`${point.label}-${point.x}-${point.y}-${idx}`} cx={point.x} cy={point.y} r="0.8" fill="#b8e986" stroke="#10241d" strokeWidth="0.3" />)}
     </svg>
-    {measurement.roadWidth > 0 && <div className="pointer-events-none absolute left-[42%] top-[58%] rounded-md border border-[#b8e986]/60 bg-[#10241d]/80 px-2 py-1 text-[10px] font-medium text-[#d9ffc4] backdrop-blur-md">{measurement.roadWidth.toFixed(2)} m · ROAD WIDTH</div>}
+    {measurement.roadWidth > 0 && geometryVisible && (
+      <div
+        style={{ left: `${badgeX}%`, top: `${bottomY - 4.5}%`, transform: "translate(-50%, -50%)" }}
+        className="pointer-events-none absolute flex items-center gap-1.5 rounded-full border border-[#38ef7d]/70 bg-[#0d1f18]/90 px-3 py-0.5 text-[10px] font-semibold text-[#86efac] shadow-xl backdrop-blur-md"
+      >
+        <span className="h-1.5 w-1.5 rounded-full bg-[#38ef7d] animate-pulse" />
+        <span>{measurement.roadWidth.toFixed(2)} m</span>
+        <span className="text-white/40 font-normal">|</span>
+        <span className="text-white/60 font-normal text-[9px] uppercase tracking-wider">Road Width</span>
+      </div>
+    )}
     <div className="absolute left-4 top-4 flex items-center gap-2 rounded-full border border-white/10 bg-[#101918]/65 px-3 py-1.5 text-[10px] font-semibold uppercase tracking-[0.15em] text-white/70 backdrop-blur-md"><span className="live-dot" /> {isVideo ? "Video analysis" : "Image analysis"}</div>
     <div className="absolute right-4 top-4"><button type="button" data-testid="video-scan-mode-button" onClick={onExpand} aria-label="Open deep analysis" className="glass-control flex h-9 w-9 items-center justify-center rounded-full text-white"><ScanLine size={15}/></button></div>
     <div className="absolute bottom-0 left-0 right-0 bg-gradient-to-t from-[#08100f] via-[#08100f]/75 to-transparent px-4 pb-4 pt-20 sm:px-6 sm:pb-6">

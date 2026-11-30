@@ -59,7 +59,12 @@ export interface RoadBoundary {
   leftBottomX: number;
   rightTopX: number;
   rightBottomX: number;
+  topY?: number;
+  bottomY?: number;
   confidence: number;
+  centerRatio?: number;
+  kerbRatio?: number;
+  divergence?: number;
 }
 
 export interface VideoOverlayMetadata {
